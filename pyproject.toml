@@ -1,26 +1,27 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "invoiceiq"
-version = "1.0.0"
+version = "1.1.0"
 description = "GST purchase invoice checks and GSTR-2B reconciliation for Indian finance teams"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [{ name = "Chandini Pradhan" }]
 dependencies = [
-  "pdfplumber>=0.11",
-  "pydantic>=2.6",
-  "openpyxl>=3.1",
-  "requests>=2.31",
+  "pdfplumber>=0.11.11",
+  "pydantic>=2.14",
+  "openpyxl>=3.1.5",
+  "requests>=2.34",
 ]
 
 [project.optional-dependencies]
-api = ["fastapi>=0.110", "uvicorn>=0.29", "python-multipart>=0.0.9"]
-app = ["streamlit>=1.35"]
-dev = ["pytest>=8.0", "ruff>=0.5", "reportlab>=4.0", "httpx>=0.27"]
+api = ["fastapi>=0.170", "uvicorn>=0.58", "python-multipart>=0.0.37"]
+app = ["streamlit>=1.69", "reportlab>=5.2"]  # reportlab draws the sample invoices
+dev = ["pytest>=9.2", "pytest-cov>=7.1", "ruff>=0.17", "reportlab>=5.2", "httpx2"]
 
 [project.scripts]
 invoiceiq = "invoiceiq.cli:main"
@@ -37,8 +38,12 @@ line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP"]
+select = ["E", "F", "I", "B", "UP", "S"]  # S: security rules
 ignore = ["B008"]  # FastAPI's File()/Form()/Depends() defaults are idiomatic
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S"]
+"src/invoiceiq/synth.py" = ["S311"]  # seeded random data, not cryptography
 
 [tool.ruff.lint.isort]
 known-first-party = ["invoiceiq", "conftest"]

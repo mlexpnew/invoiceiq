@@ -11,23 +11,25 @@ Any OpenAI-compatible endpoint works; presets cover Groq, Gemini, OpenRouter and
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from collections.abc import Callable
 
 from ..models import Invoice, LineItem
 from .rules import confidence, parse_date
 
 PRESETS = {
-    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "llama-3.3-70b-versatile"),
+    "groq": ("https://api.groq.com/openai/v1", "GROQ_API_KEY", "openai/gpt-oss-120b"),
     "gemini": (
         "https://generativelanguage.googleapis.com/v1beta/openai",
         "GEMINI_API_KEY",
-        "gemini-2.5-flash",
+        "gemini-3.8-flash",
     ),
     "openrouter": (
         "https://openrouter.ai/api/v1",
         "OPENROUTER_API_KEY",
-        "meta-llama/llama-3.3-70b-instruct",
+        "openai/gpt-oss-120b",
     ),
     "ollama": ("http://localhost:11434/v1", None, "qwen2.5:7b-instruct"),
 }
@@ -45,6 +47,15 @@ INVOICE TEXT:
 """
 
 
+def from_env() -> LLMExtractor | None:
+    """The fallback for the API and the app: off unless INVOICEIQ_LLM names a provider.
+
+    Off by default because it sends invoice text to that provider.
+    """
+    provider = os.getenv("INVOICEIQ_LLM", "").strip().lower()
+    return LLMExtractor(provider) if provider else None
+
+
 class LLMExtractor:
     def __init__(
         self,
@@ -52,6 +63,8 @@ class LLMExtractor:
         model: str | None = None,
         post: Callable[[str, dict, dict], dict] | None = None,
     ) -> None:
+        if provider not in PRESETS:
+            raise RuntimeError(f"unknown LLM provider {provider!r}: use {', '.join(PRESETS)}")
         base, key_env, default_model = PRESETS[provider]
         key = os.getenv(key_env) if key_env else None
         if key_env and not key:
@@ -60,7 +73,7 @@ class LLMExtractor:
         self.headers = {"Content-Type": "application/json"}
         if key:
             self.headers["Authorization"] = f"Bearer {key}"
-        self.model = model or default_model
+        self.model = model or os.getenv("INVOICEIQ_LLM_MODEL") or default_model
         self._post = post or _post
 
     def fields(self, text: str) -> dict:
@@ -71,7 +84,10 @@ class LLMExtractor:
             "messages": [{"role": "user", "content": PROMPT.format(text=text[:12000])}],
         }
         data = self._post(self.url, self.headers, body)
-        return json.loads(data["choices"][0]["message"]["content"])
+        fields = json.loads(data["choices"][0]["message"]["content"])
+        if not isinstance(fields, dict):
+            raise ValueError("the model did not return a JSON object")
+        return grounded(fields, text)
 
 
 def _post(url: str, headers: dict, body: dict) -> dict:
@@ -84,13 +100,33 @@ def _post(url: str, headers: dict, body: dict) -> dict:
 
 def _num(v) -> float:
     try:
-        return round(float(str(v).replace(",", "")), 2)
+        n = float(str(v).replace(",", ""))
     except (TypeError, ValueError):
         return 0.0
+    return round(n, 2) if math.isfinite(n) else 0.0
+
+
+def grounded(fields: dict, text: str) -> dict:
+    """Drop identifiers and amounts that are not printed on the invoice.
+
+    This is the guard against invented values, including ones planted by instructions
+    hidden inside a PDF.
+    """
+    squashed = re.sub(r"\s", "", text).upper()
+    printed = {_num(n) for n in re.findall(r"\d[\d,]*(?:\.\d+)?", text)}
+    out = dict(fields)
+    for key in ("supplier_gstin", "buyer_gstin", "invoice_no"):
+        if key in out and re.sub(r"\s", "", str(out[key] or "")).upper() not in squashed:
+            out[key] = ""
+    for key in ("taxable_value", "cgst", "sgst", "igst", "round_off", "total"):
+        if key in out and abs(_num(out[key])) not in printed:
+            out[key] = 0
+    return out
 
 
 def merge(inv: Invoice, llm_fields: dict) -> Invoice:
     """Fill only what the rules left empty; keep provenance in `extractor`."""
+    inv = inv.model_copy(deep=True)  # a failure halfway must not leave a half-filled invoice
     filled = 0
     for key in ("supplier_name", "supplier_gstin", "buyer_name", "buyer_gstin",
                 "place_of_supply", "invoice_no"):  # fmt: skip

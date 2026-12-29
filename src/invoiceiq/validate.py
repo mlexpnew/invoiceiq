@@ -7,7 +7,7 @@ Errors block posting and ITC claims; warnings need a human look.
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 
 from . import gstin as G
 from .models import Invoice, Issue, Severity
@@ -17,6 +17,14 @@ TOLERANCE = 1.0  # rupees: invoices round each tax line, so allow small drift
 INVOICE_NO_RE = re.compile(r"^[A-Za-z0-9/-]{1,16}$")  # CGST Rule 46: max 16 chars, / and -
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def today_ist() -> date:
+    """Indian date: a UTC server would call a morning invoice "future" until 05:30 IST."""
+    return datetime.now(IST).date()
+
+
 def itc_deadline(invoice_date: date) -> date:
     """Last date to claim ITC, Section 16(4): 30 November after the financial year ends."""
     fy_end_year = invoice_date.year + 1 if invoice_date.month >= 4 else invoice_date.year
@@ -24,7 +32,7 @@ def itc_deadline(invoice_date: date) -> date:
 
 
 def validate(inv: Invoice, company_gstin: str = "", today: date | None = None) -> list[Issue]:
-    today = today or date.today()
+    today = today or today_ist()
     issues: list[Issue] = []
 
     def add(code: str, sev: Severity, msg: str) -> None:
@@ -36,8 +44,11 @@ def validate(inv: Invoice, company_gstin: str = "", today: date | None = None) -
 
     E, W = Severity.ERROR, Severity.WARNING
 
-    # Required fields
-    for field in ("supplier_gstin", "invoice_no", "invoice_date"):
+    if inv.doc_type != "tax invoice":
+        add("DOC_TYPE", E, f"this is a {inv.doc_type}, not a tax invoice: do not claim ITC on it")
+
+    # Required fields. Without your GSTIN printed on it, an invoice cannot support ITC.
+    for field in ("supplier_gstin", "buyer_gstin", "invoice_no", "invoice_date"):
         if not getattr(inv, field):
             add("MISSING_FIELD", E, f"{field.replace('_', ' ')} not found")
     if inv.total <= 0:
@@ -71,6 +82,8 @@ def validate(inv: Invoice, company_gstin: str = "", today: date | None = None) -
             add("ITC_DEADLINE", W, f"ITC must be claimed by {deadline}: {days_left} days left")
 
     # Rates and line math
+    if not inv.items:
+        add("NO_LINE_ITEMS", E, "line items could not be read, so rates and tax are unverified")
     for i, it in enumerate(inv.items, start=1):
         verdict = check_rate(it.gst_rate, inv.invoice_date)
         if verdict == "invalid":

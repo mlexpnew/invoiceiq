@@ -1,11 +1,14 @@
-FROM python:3.12-slim
+FROM python:3.14-slim
 
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
 WORKDIR /app
-ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PATH="/app/.venv/bin:$PATH"
 
-COPY pyproject.toml README.md ./
+# Dependencies come first and from the lock file: cached, and identical on every build
+COPY pyproject.toml uv.lock README.md LICENSE ./
+RUN uv sync --locked --no-dev --extra api --no-install-project --no-cache
 COPY src ./src
-RUN pip install --no-cache-dir ".[api]"
+RUN uv sync --locked --no-dev --extra api --no-editable --no-cache
 
 RUN useradd --create-home app
 USER app

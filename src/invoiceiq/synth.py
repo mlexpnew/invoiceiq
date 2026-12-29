@@ -1,6 +1,6 @@
 """Synthetic benchmark: realistic GST invoice PDFs with known answers.
 
-Real client invoices cannot be published, so the benchmark generates PDFs from three
+Real client invoices cannot be published, so the benchmark generates PDFs from several
 vendor layouts (different labels, date formats, column orders and tax presentation),
 injects the errors accountants actually find, and records the ground truth. Matching
 GSTR-2B data is generated with the gaps a real portal shows: unfiled invoices, value
@@ -12,6 +12,7 @@ differences, ITC marked unavailable, and purchases missing from the books.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import random
@@ -210,11 +211,11 @@ def _copy_as(doc: Doc, file: str, invoice_no: str, fault: str) -> Doc:
     return d
 
 
-# "ledger" was the first held-out layout. It exposed generic gaps (see README, error
-# analysis), so after fixing them it joined the dev set and "einvoice" became the new
-# held-out layout, written before any extractor run against it.
-DEV_TEMPLATES = ["classic", "modern", "compact", "ledger"]
-HELD_OUT_TEMPLATES = ["einvoice"]
+# Each held-out layout is written before any extractor run against it. Once its score is
+# recorded and its gaps are fixed, it joins the dev set and a new one replaces it:
+# "ledger" first, then "einvoice", now "tallyprime" (see README, error analysis).
+DEV_TEMPLATES = ["classic", "modern", "compact", "ledger", "einvoice"]
+HELD_OUT_TEMPLATES = ["tallyprime"]
 
 
 def generate(
@@ -321,7 +322,7 @@ def render(doc: Doc) -> bytes:
         if doc.round_off:
             line(f"Rounding Off {_money(doc.round_off)}", x=345)
         line(f"Total Amount (Rs.) {_money(doc.total)}", x=345, bold=True)
-    elif t == "ledger":  # held-out layout: typical of Tally-printed invoices
+    elif t == "ledger":  # typical of Tally-printed invoices
         line(f"M/s {sname}", size=13, bold=True, gap=18)
         line(f"GST No: {sg}", gap=20)
         line("TAX INVOICE  (Original for Recipient)", bold=True, gap=18)
@@ -344,12 +345,12 @@ def render(doc: Doc) -> bytes:
                 line(f"Add: {lab}   {_money(v)}", x=330)
         line(f"Rounded Off (+/-)   {_money(doc.round_off)}", x=330)
         line(f"Total Invoice Value   {_money(doc.total)}", x=330, bold=True)
-    elif t == "einvoice":  # held-out: modelled on the GST e-invoice (IRN) print format
-        irn = f"{abs(hash((doc.file, doc.invoice_no))):x}".ljust(64, "a")[:64]
+    elif t == "einvoice":  # modelled on the GST e-invoice (IRN) print format
+        irn = hashlib.sha256(f"{doc.file}|{doc.invoice_no}".encode()).hexdigest()
         line("e-Invoice", size=14, bold=True, gap=18)
         line(f"IRN: {irn}", size=7)
-        line(f"Ack No.: 1126{abs(hash(doc.file)) % 10**11:011d}   Ack Date: "
-             f"{doc.invoice_date:%d/%m/%Y}", size=8, gap=18)  # fmt: skip
+        line(f"Ack No.: 1126{int(irn[:12], 16) % 10**11:011d}   Ack Date: "
+             f"{doc.invoice_date + timedelta(days=1):%d/%m/%Y}", size=8, gap=18)  # fmt: skip
         line("1. e-Invoice Details", bold=True)
         line(f"Document Type: Tax Invoice   Document No.: {doc.invoice_no}")
         line(f"Document Date: {doc.invoice_date:%d/%m/%Y}", gap=18)
@@ -373,6 +374,39 @@ def render(doc: Doc) -> bytes:
         line(f"IGST Amt: {_money(doc.igst)}", x=300)
         line(f"Rnd. off Amt: {_money(doc.round_off)}", x=300)
         line(f"Tot Inv. Amt: {_money(doc.total)}", x=300, bold=True)
+    elif t == "tallyprime":  # held-out: modelled on the Tally Prime default print
+        line("Tax Invoice", x=250, size=12, bold=True, gap=20)
+        row([(40, sname), (320, "Invoice No."), (450, "Dated")], bold=True)
+        row([(40, "Plot 18, KIADB Estate"), (320, doc.invoice_no),
+             (450, f"{doc.invoice_date.day}-{doc.invoice_date:%b-%y}")])  # fmt: skip
+        row([(40, f"GSTIN/UIN: {sg}"), (320, "Delivery Note"), (450, "Mode/Terms of Payment")])
+        row([(40, f"State Name : {G.STATES[sg[:2]]}, Code : {sg[:2]}"), (450, "30 Days")])
+        row([(40, "Buyer (Bill to)"), (320, "Buyer's Order No."), (450, "Dated")])
+        row([(40, bname)], bold=True)
+        row([(40, f"GSTIN/UIN : {bg}")])
+        row([(40, f"State Name : {G.STATES[bg[:2]]}, Code : {bg[:2]}")])
+        row([(40, f"Place of Supply : {state_name}")])
+        y[0] -= 8
+        row([(40, "Sl"), (60, "Description of Goods"), (230, "HSN/SAC"), (290, "Quantity"),
+             (350, "Rate"), (420, "per"), (470, "Amount")], bold=True)  # fmt: skip
+        for n, it in enumerate(doc.items, 1):
+            row([(40, str(n)), (60, it.desc), (230, it.hsn), (290, f"{it.qty} Nos"),
+                 (350, _money(it.price)), (420, "Nos"), (470, _money(it.amount))])  # fmt: skip
+        for lab, v in (("CGST", doc.cgst), ("SGST", doc.sgst), ("IGST", doc.igst)):
+            if v:
+                row([(150, f"Output {lab}"), (470, _money(v))])
+        if doc.round_off:
+            row([(150, "Round Off"), (470, _money(doc.round_off))])
+        row([(150, "Total"), (290, f"{sum(i.qty for i in doc.items)} Nos"),
+             (460, f"Rs. {_money(doc.total)}")], bold=True)  # fmt: skip
+        y[0] -= 8
+        row([(40, "HSN/SAC"), (200, "Taxable Value"), (300, "GST Rate"), (400, "Tax Amount")],
+            bold=True)  # fmt: skip
+        for it in doc.items:
+            row([(40, it.hsn), (200, _money(it.amount)), (300, f"{it.rate:g}%"),
+                 (400, _money(it.amount * it.rate / 100))])  # fmt: skip
+        row([(40, "Total"), (200, _money(doc.taxable)),
+             (400, _money(doc.cgst + doc.sgst + doc.igst))], bold=True)  # fmt: skip
     else:  # compact
         line(f"From: {sname} GSTIN {sg}", bold=True)
         line(f"To: {bname} GSTIN {bg}", gap=20)
