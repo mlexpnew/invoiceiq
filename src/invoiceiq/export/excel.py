@@ -11,9 +11,11 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from ..followup import followups
 from ..models import Severity
 from ..pipeline import Result
 from ..reconcile import summarize
+from ..text import clean
 
 HEADER = PatternFill("solid", fgColor="1F3A5F")
 RED = PatternFill("solid", fgColor="FBE3E1")
@@ -21,6 +23,10 @@ AMBER = PatternFill("solid", fgColor="FFF4D6")
 GREEN = PatternFill("solid", fgColor="E3F4E8")
 # Indian digit grouping (1,23,45,678.00): Excel needs conditional sections for lakh/crore
 INR = r"[>=10000000]##\,##\,##\,##0.00;[>=100000]##\,##\,##0.00;##,##0.00"
+
+
+def _safe(row: list) -> list:
+    return [clean(v) if isinstance(v, str) else v for v in row]
 
 
 def _sheet(wb: Workbook, title: str, headers: list[str], rows: list[list], money_cols=()):
@@ -31,7 +37,7 @@ def _sheet(wb: Workbook, title: str, headers: list[str], rows: list[list], money
         c.fill = HEADER
         c.alignment = Alignment(vertical="center")
     for r in rows:
-        ws.append(r)
+        ws.append(_safe(r))
     for col in money_cols:
         for cell in ws.iter_rows(min_row=2, min_col=col, max_col=col):
             cell[0].number_format = INR
@@ -46,7 +52,7 @@ def _sheet(wb: Workbook, title: str, headers: list[str], rows: list[list], money
 def workbook(res: Result) -> bytes:
     wb = Workbook()
     wb.remove(wb.active)
-    blocked = res.blocked_sources()
+    blocked, hold = res.blocked_sources(), res.hold_sources()
 
     # Summary
     ws = wb.create_sheet("Summary")
@@ -54,13 +60,15 @@ def workbook(res: Result) -> bytes:
     warnings = len(res.issues) - errors
     lines = [
         ("Invoices processed", len(res.invoices)),
-        ("Ready to post (no errors)", len(res.invoices) - len(blocked)),
+        ("Ready to post (no errors)", len(res.clean())),
         ("Blocked (errors)", len(blocked)),
         ("Errors / warnings", f"{errors} / {warnings}"),
     ]
     if res.recon:
         s = summarize(res.recon)
         lines += [
+            ("Ready to post and claim ITC now", len(res.claimable())),
+            ("Ready to post, hold ITC", len(res.clean()) - len(res.claimable())),
             ("ITC as per books", s["itc_in_books"]),
             ("ITC as per GSTR-2B", s["itc_in_2b"]),
             ("ITC at risk", s["itc_at_risk"]),
@@ -78,14 +86,15 @@ def workbook(res: Result) -> bytes:
         for c in ws[ws.max_row]:
             c.font = Font(bold=True)
         for g, c in s["suppliers_to_chase"].items():
-            ws.append([c["supplier"], g, c["invoices"], c["itc_at_risk"]])
+            ws.append(_safe([c["supplier"], g, c["invoices"], c["itc_at_risk"]]))
             ws.cell(ws.max_row, 4).number_format = INR
     ws.column_dimensions["A"].width = 34
     ws.column_dimensions["B"].width = 22
 
     # Invoices
     inv_rows = [
-        [i.source, "BLOCKED" if i.source in blocked else "OK", i.supplier_name, i.supplier_gstin,
+        [i.source, "BLOCKED" if i.source in blocked else "HOLD ITC" if i.source in hold else "OK",
+         i.supplier_name, i.supplier_gstin,
          i.invoice_no, i.invoice_date.isoformat() if i.invoice_date else "", i.taxable_value,
          i.cgst, i.sgst, i.igst, i.total, i.extractor, i.confidence]
         for i in res.invoices
@@ -95,7 +104,7 @@ def workbook(res: Result) -> bytes:
                  "Taxable", "CGST", "SGST", "IGST", "Total", "Read by", "Confidence"],
                 inv_rows, money_cols=range(7, 12))  # fmt: skip
     for row in ws.iter_rows(min_row=2, max_col=2):
-        row[1].fill = RED if row[1].value == "BLOCKED" else GREEN
+        row[1].fill = {"BLOCKED": RED, "HOLD ITC": AMBER}.get(row[1].value, GREEN)
 
     # Issues
     ws = _sheet(wb, "Issues", ["File", "Invoice No", "Severity", "Code", "What to do"],
@@ -115,7 +124,22 @@ def workbook(res: Result) -> bytes:
                     money_cols=range(6, 10))  # fmt: skip
         for row in ws.iter_rows(min_row=2, max_col=1):
             row[0].fill = GREEN if row[0].value == "matched" else (
-                AMBER if row[0].value == "missing_in_books" else RED)  # fmt: skip
+                AMBER if row[0].value in ("missing_in_books", "credit_note") else RED)  # fmt: skip
+
+        mails = followups(res.recon)
+        if mails:
+            ws = _sheet(wb, "Follow-ups", ["Supplier", "GSTIN", "Subject", "Email"],
+                        [[m["supplier"], g, m["subject"], m["body"]]
+                         for g, m in mails.items()])  # fmt: skip
+            for row in ws.iter_rows(min_row=2, min_col=4, max_col=4):
+                row[0].alignment = Alignment(wrap_text=True, vertical="top")
+
+    # Names come from PDFs we do not control: text such as =HYPERLINK(...) must stay text
+    for ws in wb:
+        for row in ws.iter_rows():
+            for cell in row:
+                if cell.data_type == "f":
+                    cell.data_type = "s"
 
     buf = io.BytesIO()
     wb.save(buf)

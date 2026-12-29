@@ -7,10 +7,16 @@ Each voucher balances to zero: party credited, purchase and input tax ledgers de
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
-from xml.sax.saxutils import escape
+from xml.sax.saxutils import escape as _xml_escape
 
 from ..models import Invoice
+from ..text import clean
+
+
+def escape(value: str) -> str:
+    return _xml_escape(clean(value))
 
 
 @dataclass(frozen=True)
@@ -20,6 +26,7 @@ class Ledgers:
     sgst: str = "Input SGST"
     igst: str = "Input IGST"
     round_off: str = "Round Off"
+    pending: str = "{ledger} - Pending 2B"  # credit that GSTR-2B does not support yet
 
 
 def _entry(ledger: str, amount: float) -> str:
@@ -34,7 +41,9 @@ def _entry(ledger: str, amount: float) -> str:
     )
 
 
-def voucher(inv: Invoice, ledgers: Ledgers = Ledgers()) -> tuple[str, float]:
+def voucher(
+    inv: Invoice, ledgers: Ledgers = Ledgers(), hold: bool = False
+) -> tuple[str, float]:
     """Return voucher XML and its balance (must be 0.00)."""
     entries = [(inv.supplier_name or inv.supplier_gstin, inv.total)]
     by_rate: dict[float, float] = {}
@@ -47,7 +56,8 @@ def voucher(inv: Invoice, ledgers: Ledgers = Ledgers()) -> tuple[str, float]:
     for ledger, amount in ((ledgers.cgst, inv.cgst), (ledgers.sgst, inv.sgst),
                            (ledgers.igst, inv.igst)):  # fmt: skip
         if amount:
-            entries.append((ledger, -amount))
+            name = ledgers.pending.format(ledger=ledger) if hold else ledger
+            entries.append((name, -amount))
     balance = round(sum(a for _, a in entries), 2)
     if balance:  # rounding difference goes to the round-off ledger
         entries.append((ledgers.round_off, -balance))
@@ -59,7 +69,7 @@ def voucher(inv: Invoice, ledgers: Ledgers = Ledgers()) -> tuple[str, float]:
         f"<REFERENCE>{escape(inv.invoice_no)}</REFERENCE>"
         f"<REFERENCEDATE>{inv.invoice_date:%Y%m%d}</REFERENCEDATE>"
         f"<PARTYLEDGERNAME>{escape(entries[0][0])}</PARTYLEDGERNAME>"
-        f"<PARTYGSTIN>{inv.supplier_gstin}</PARTYGSTIN>"
+        f"<PARTYGSTIN>{escape(inv.supplier_gstin)}</PARTYGSTIN>"
         f"<NARRATION>Imported by InvoiceIQ from {escape(inv.source)}</NARRATION>"
         + "".join(_entry(name, amt) for name, amt in entries)
         + "</VOUCHER></TALLYMESSAGE>"
@@ -67,8 +77,14 @@ def voucher(inv: Invoice, ledgers: Ledgers = Ledgers()) -> tuple[str, float]:
     return xml, round(sum(a for _, a in entries), 2)
 
 
-def tally_xml(invoices: list[Invoice], company: str, ledgers: Ledgers = Ledgers()) -> str:
-    body = "".join(voucher(inv, ledgers)[0] for inv in invoices)
+def tally_xml(
+    invoices: list[Invoice],
+    company: str,
+    ledgers: Ledgers = Ledgers(),
+    hold: Collection[str] = (),
+) -> str:
+    """`hold` lists sources whose tax goes to the pending ledgers, not to claimable ITC."""
+    body = "".join(voucher(inv, ledgers, inv.source in hold)[0] for inv in invoices)
     return (
         '<?xml version="1.0" encoding="UTF-8"?>'
         "<ENVELOPE><HEADER><TALLYREQUEST>Import Data</TALLYREQUEST></HEADER>"

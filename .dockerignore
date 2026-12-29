@@ -1,0 +1,10 @@
+.git
+.venv
+.env
+*.egg-info
+__pycache__
+eval_results
+bench
+data
+docs
+tests

@@ -26,7 +26,7 @@ def test_workbook_has_review_sheets():
     res = process([(d.file, render(d)) for d in docs], COMPANY[1],
                   load_gstr2b(json.dumps(data)), today=TODAY)  # fmt: skip
     wb = load_workbook(io.BytesIO(workbook(res)))
-    assert wb.sheetnames == ["Summary", "Invoices", "Issues", "GSTR-2B Recon"]
+    assert wb.sheetnames == ["Summary", "Invoices", "Issues", "GSTR-2B Recon", "Follow-ups"]
     assert wb["Invoices"].max_row == 13
 
 
@@ -62,3 +62,8 @@ def test_streamlit_app_runs_on_sample_data():
     at.run()
     at.button[0].click().run()
     assert not at.exception and at.metric[0].value == "24"
+    at.run()  # any later click, such as a download, must keep the results on screen
+    assert at.metric[0].value == "24"
+    at.text_input[0].set_value("123").run()
+    at.button[0].click().run()
+    assert "not valid" in at.error[0].value and not at.metric

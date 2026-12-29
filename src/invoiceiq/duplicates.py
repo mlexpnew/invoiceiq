@@ -1,29 +1,44 @@
 """Duplicate invoices: the most common way ITC gets claimed twice.
 
 Exact duplicate: same supplier and same invoice number after normalising formatting
-("INV/007" and "inv-7" are the same document). Possible duplicate: same supplier, same
+("INV/007" and "inv-7" are the same document) within one financial year, because
+suppliers may restart numbering every April. Possible duplicate: same supplier, same
 total and same date under a different number, which usually means a re-issued copy.
 """
 
 from __future__ import annotations
 
 import re
+from datetime import date
 
 from .models import Invoice, Issue, Severity
 
 
 def normalize_invoice_no(no: str) -> str:
-    """Uppercase, strip leading zeros in each number, drop separators."""
-    s = re.sub(r"\d+", lambda m: str(int(m.group())), no.upper())
-    return re.sub(r"[^A-Z0-9]", "", s)
+    """Split into letter and number groups, ignoring case, separators and leading zeros.
+
+    Groups stay apart, so INV/1/11 and INV/11/1 remain two different invoices.
+    """
+    return "-".join(
+        str(int(g)) if g.isdigit() else g for g in re.findall(r"[A-Z]+|[0-9]+", no.upper())
+    )
+
+
+def financial_year(d: date | None) -> int | None:
+    """Starting year of the Indian financial year (April to March)."""
+    return None if d is None else d.year if d.month >= 4 else d.year - 1
 
 
 def find_duplicates(invoices: list[Invoice]) -> list[Issue]:
     issues: list[Issue] = []
-    seen_no: dict[tuple[str, str], Invoice] = {}
+    seen_no: dict[tuple, Invoice] = {}
     seen_amount: dict[tuple, Invoice] = {}
     for inv in invoices:
-        key = (inv.supplier_gstin, normalize_invoice_no(inv.invoice_no))
+        key = (
+            inv.supplier_gstin,
+            normalize_invoice_no(inv.invoice_no),
+            financial_year(inv.invoice_date),
+        )
         if inv.invoice_no and key in seen_no:
             first = seen_no[key]
             issues.append(

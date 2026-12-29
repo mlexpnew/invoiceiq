@@ -5,10 +5,13 @@ from __future__ import annotations
 from datetime import date
 from enum import StrEnum
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class LineItem(BaseModel):
+    # NaN compares False with everything, so it would slip past every arithmetic check
+    model_config = ConfigDict(allow_inf_nan=False, validate_assignment=True)
+
     description: str
     hsn: str = ""
     qty: float = 1.0
@@ -18,7 +21,10 @@ class LineItem(BaseModel):
 
 
 class Invoice(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False, validate_assignment=True)
+
     source: str = ""  # file name, so every row traces back to a document
+    doc_type: str = "tax invoice"  # anything else cannot support an ITC claim
     supplier_name: str = ""
     supplier_gstin: str = ""
     buyer_name: str = ""
@@ -60,10 +66,12 @@ class ReconStatus(StrEnum):
     MISSING_IN_2B = "missing_in_2b"  # in books, supplier has not filed: ITC at risk
     MISSING_IN_BOOKS = "missing_in_books"  # in 2B, not recorded in purchase register
     ITC_UNAVAILABLE = "itc_unavailable"  # in 2B but flagged not eligible
+    CREDIT_NOTE = "credit_note"  # supplier credit note in 2B: reduces your ITC
 
 
 class ReconRow(BaseModel):
     status: ReconStatus
+    source: str = ""  # invoice file, empty for rows that exist only on the portal
     supplier_gstin: str
     supplier_name: str = ""
     invoice_no: str
@@ -72,4 +80,5 @@ class ReconRow(BaseModel):
     gstr2b_tax: float = 0.0
     difference: float = 0.0
     itc_at_risk: float = 0.0
+    itc_available: bool = True
     note: str = ""

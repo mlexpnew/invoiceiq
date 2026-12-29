@@ -11,10 +11,11 @@ import logging
 import sys
 from pathlib import Path
 
+from . import gstin
 from .export.excel import workbook
 from .export.tally import tally_xml
 from .pipeline import process
-from .reconcile import load_gstr2b, summarize
+from .reconcile import Gstr2bError, load_gstr2b, summarize
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -30,25 +31,43 @@ def main(argv: list[str] | None = None) -> int:
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.WARNING, stream=sys.stderr)
 
-    pdfs = sorted(Path(a.folder).glob("*.pdf"))
+    folder = Path(a.folder)
+    if not folder.is_dir():
+        print(f"{a.folder} is not a folder", file=sys.stderr)
+        return 2
+    pdfs = sorted(f for f in folder.iterdir() if f.is_file() and f.suffix.lower() == ".pdf")
     if not pdfs:
         print(f"no PDFs in {a.folder}", file=sys.stderr)
+        return 2
+    company = a.company_gstin.strip().upper()
+    if company and (bad := gstin.problems(company)):
+        print(f"--company-gstin: {'; '.join(bad)}", file=sys.stderr)
         return 2
     gstr2b = None
     if a.gstr2b:
         path = Path(a.gstr2b)
-        gstr2b = load_gstr2b(path.read_bytes(), path.name)
+        try:
+            gstr2b = load_gstr2b(path.read_bytes(), path.name)
+        except (OSError, Gstr2bError) as exc:
+            print(f"--gstr2b: {exc}", file=sys.stderr)
+            return 2
     llm = None
     if a.llm:
         from .extract.llm import LLMExtractor
 
-        llm = LLMExtractor(a.llm)
+        try:
+            llm = LLMExtractor(a.llm)
+        except RuntimeError as exc:
+            print(f"--llm: {exc}", file=sys.stderr)
+            return 2
 
-    res = process([(f.name, f.read_bytes()) for f in pdfs], a.company_gstin, gstr2b, llm)
+    res = process([(f.name, f.read_bytes()) for f in pdfs], company, gstr2b, llm)
     Path(a.out).write_bytes(workbook(res))
     clean = res.clean()
     if a.tally:
-        Path(a.tally).write_text(tally_xml(clean, a.company_name), encoding="utf-8")
+        Path(a.tally).write_text(
+            tally_xml(clean, a.company_name, hold=res.hold_sources()), encoding="utf-8"
+        )
 
     summary = {
         "invoices": len(res.invoices),
@@ -59,13 +78,16 @@ def main(argv: list[str] | None = None) -> int:
     }
     if res.recon:
         s = summarize(res.recon)
-        summary.update(itc_at_risk=s["itc_at_risk"], recon=s["counts"])
+        summary.update(
+            claim_itc_now=len(res.claimable()), itc_at_risk=s["itc_at_risk"], recon=s["counts"]
+        )
     if a.json:
         print(json.dumps(summary, indent=2))
     else:
         print(f"{summary['invoices']} invoices: {summary['ready_to_post']} ready to post, "
               f"{summary['blocked']} blocked, {summary['issues']} issues")  # fmt: skip
         if res.recon:
+            print(f"{summary['claim_itc_now']} matched in GSTR-2B: claim ITC now, hold the rest")
             print(f"ITC at risk: Rs. {summary['itc_at_risk']:,.2f}")
         print(f"review workbook: {a.out}" + (f", Tally file: {a.tally}" if a.tally else ""))
     return 0

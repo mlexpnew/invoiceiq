@@ -1,9 +1,9 @@
 """GST rate regimes.
 
 GST 2.0 (effective 22 Sep 2025) moved most goods to two slabs, 5% and 18%, with 40% for
-luxury and sin goods. 12% and 28% were folded in, though a few items (for example tobacco,
-until compensation cess ends) still carry 28%. So an old slab on a new invoice is a
-warning for review, not an automatic error.
+luxury and sin goods. 12% and 28% were folded in, though tobacco stayed at 28% until it moved
+to 40% on 1 Feb 2026. So an old slab on a new invoice is a warning for review, not an
+automatic error.
 """
 
 from __future__ import annotations

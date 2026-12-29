@@ -11,21 +11,32 @@ on:
         required: false
         default: ""
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ["3.11", "3.14"]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
         with:
-          python-version: "3.12"
-          cache: pip
-      - name: Install
-        run: pip install -e ".[dev,api,app]"
-      - name: Lint
-        run: ruff check .
-      - name: Tests
-        run: pytest -q
+          python-version: ${{ matrix.python }}
+      - name: Install the locked versions
+        run: uv sync --locked --all-extras
+      - name: Lint and security rules
+        run: uv run ruff check .
+      - name: Tests (fails under 90% coverage)
+        run: uv run pytest -q --cov=invoiceiq --cov-fail-under=90
+      - name: Known vulnerabilities in dependencies
+        run: |
+          uv export --locked --all-extras --no-emit-project -o /tmp/requirements.txt -q
+          # GHSA-rr9w-vmjp-9cg9: Pillow ImageMath crash, no fixed release yet (Dec 2026).
+          # InvoiceIQ never calls ImageMath. Remove this line once Pillow ships a fix.
+          uvx pip-audit -r /tmp/requirements.txt --disable-pip --ignore-vuln CVE-2026-137940
       - name: Benchmark (fails if any score drops below 95% on the dev layouts)
         env:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
@@ -33,20 +44,20 @@ jobs:
           LLM: ${{ inputs.llm }}
         run: |
           set +e
-          python -m invoiceiq.evaluate --n 160 --gate ${LLM:+--llm "$LLM"}
+          uv run python -m invoiceiq.evaluate --n 160 --gate ${LLM:+--llm "$LLM"}
           code=$?
           cat eval_results/report.md >> "$GITHUB_STEP_SUMMARY"
           exit $code
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: benchmark
+          name: benchmark-${{ matrix.python }}
           path: eval_results/
 
   docker:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build and smoke test the API image
         run: |
           docker build -t invoiceiq .

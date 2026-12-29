@@ -18,26 +18,28 @@ from ..models import Invoice, LineItem
 GSTIN_TOKEN = re.compile(r"\b\d{2}[A-Z]{5}\d{4}[A-Z][0-9A-Z]Z[0-9A-Z]\b")
 AMOUNT = r"-?\s?(?:₹|Rs\.?|INR)?\s?-?[\d,]+\.\d{2}"
 AMOUNT_RE = re.compile(AMOUNT)
-BUYER_WORDS = ("bill to", "billed to", "buyer", "recipient", "ship to", "customer", "to:")
+BUYER_WORDS = (
+    "bill to", "billed to", "buyer", "recipient", "receiver", "ship to", "customer", "to:",
+)  # fmt: skip
 SELLER_WORDS = ("seller", "supplier", "from:", "sold by")
 
 LABELS = {
-    "invoice_no": r"(?:tax\s+)?(?:invoice|inv|bill)\s*(?:no\.?|number|#)",
+    "invoice_no": r"(?:tax\s+)?(?:invoice|inv|bill|document)\s*(?:no\.?|number|#)",
     "invoice_date": (
         r"(?:invoice\s+date|bill\s+date|inv\.?\s+date|date\s+of\s+(?:invoice|issue|supply)"
-        r"|dated|date)"
+        r"|document\s+date|dated|(?<!ack )(?<!ack\. )date)"
     ),
     "place_of_supply": r"(?:place\s+of\s+supply|pos)",
 }
 TOTALS = {
-    "taxable_value": r"(?:taxable\s+(?:value|amount)|sub\s*total)",
-    "cgst": r"cgst",
-    "sgst": r"(?:sgst|utgst)",
-    "igst": r"igst",
-    "round_off": r"round(?:ed|ing)?\s*off(?:\s*\(\+/-\))?",
+    "taxable_value": r"(?:tax(?:able|'ble)\s+(?:value|amount|amt)|sub\s*total)",
+    "cgst": r"cgst(?:\s+amt)?",
+    "sgst": r"(?:sgst|utgst)(?:\s+amt)?",
+    "igst": r"igst(?:\s+amt)?",
+    "round_off": r"(?:round(?:ed|ing)?|rnd\.?)\s*off(?:\s+amt)?(?:\s*\(\+/-\))?",
     "total": (
         r"(?:grand\s+total|invoice\s+total|total\s+invoice\s+value|invoice\s+value"
-        r"|total\s+amount(?:\s*\(rs\.?\))?|total\s+payable|amount\s+payable|net\s+payable)"
+        r"|tot(?:al)?\s+inv\.?\s+amt|total\s+amount(?:\s*\(rs\.?\))?|total\s+payable|amount\s+payable|net\s+payable)"
     ),
 }
 DATE_FORMATS = ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d-%b-%Y", "%d %b %Y", "%Y-%m-%d", "%d %B %Y")
@@ -58,9 +60,27 @@ ROW_AMOUNT_LAST = re.compile(  # unit column (Nos, Pcs, Kg...) is optional
 )
 ROW_GST_LAST = re.compile(
     rf"^(?:\d{{1,3}}\s+)?(?P<desc>.+?)\s+(?P<hsn>\d{{4,8}})\s+(?P<qty>\d+(?:\.\d+)?){_UNIT}\s+"
-    rf"(?P<price>{_N})\s+(?P<amt>{_N})\s+(?P<gst>\d{{1,2}}(?:\.\d+)?)\s?%$",
+    rf"(?P<price>{_N})\s+(?P<amt>{_N})\s+(?P<gst>\d{{1,2}}(?:\.\d+)?)\s?%?$",
     re.I,
 )
+
+
+# A title on its own line, or a "Credit Note No" label. A tax invoice may quote a
+# "Delivery Challan No: 44" as a reference, so that form is deliberately not enough.
+OTHER_DOCUMENT = re.compile(
+    r"^\W*(?:(?:original|duplicate)\s+)?(?:document\s+type\s*:\s*)?(?:"
+    r"(?P<title>credit\s+note|debit\s+note|pro[- ]?forma\s+invoice|quotation|estimate"
+    r"|delivery\s+challan|bill\s+of\s+supply|purchase\s+order)\W*(?:\(.*\))?\W*$"
+    r"|(?P<note>credit\s+note)\s*(?:no\b|number|#))",
+    re.I,
+)
+
+
+def document_type(lines: list[str]) -> str:
+    for line in lines[:15]:
+        if m := OTHER_DOCUMENT.match(line[:200]):
+            return " ".join((m.group("title") or m.group("note")).lower().split())
+    return "tax invoice"
 
 
 def money(s: str) -> float:
@@ -124,7 +144,7 @@ def _names(lines: list[str], supplier_gstin: str, buyer_gstin: str) -> tuple[str
     buyer = ""
     for i, ln in enumerate(lines):
         low = ln.lower().strip()
-        for w in ("bill to:", "billed to:", "buyer:", "to:"):
+        for w in ("bill to:", "billed to:", "buyer:", "recipient:", "to:"):
             if low.startswith(w):
                 rest = re.split(r"\s+GSTIN", ln.strip()[len(w) :], flags=re.I)[0].strip()
                 buyer = rest or (lines[i + 1].strip() if i + 1 < len(lines) else "")
@@ -201,12 +221,14 @@ def confidence(inv: Invoice) -> float:
 
 
 def extract(text: str, source: str = "", company_gstin: str = "") -> Invoice:
-    lines = [ln for ln in text.splitlines() if ln.strip()]
+    # Real invoice lines are short; the cap keeps regex time bounded on hostile files
+    lines = [ln[:500] for ln in text.splitlines() if ln.strip()]
     supplier_gstin, buyer_gstin = _assign_gstins(lines, company_gstin)
     supplier_name, buyer_name = _names(lines, supplier_gstin, buyer_gstin)
     raw_date = _labelled_value(lines, LABELS["invoice_date"], DATE_TOKEN.pattern)
     inv = Invoice(
         source=source,
+        doc_type=document_type(lines),
         supplier_name=supplier_name,
         supplier_gstin=supplier_gstin,
         buyer_name=buyer_name,
